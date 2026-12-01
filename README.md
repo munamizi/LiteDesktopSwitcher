@@ -10,7 +10,7 @@
 ## 安装
 
 1. 确认系统为 64 位 Windows 10 或 Windows 11，程序直接使用系统自带的 .NET Framework 4.x，无需安装 AutoHotkey 或额外运行库。
-2. 前往 [GitHub Releases](https://github.com/munamizi/LiteDesktopSwitcher/releases/latest) 的 **Assets** 下载 `LiteDesktopSwitcher.exe`，放到常用目录后双击运行。程序在后台静默运行，没有主窗口和托盘图标。
+2. 前往 [GitHub Releases](https://github.com/munamizi/LiteDesktopSwitcher/releases/latest) 的 **Assets** 下载 `LiteDesktopSwitcher.zip`，解压到常用目录后双击运行 `LiteDesktopSwitcher.exe`。程序在后台静默运行，没有主窗口和托盘图标。
 
 程序暂未进行数字签名，首次运行时 Windows SmartScreen 可能提示未知发布者，确认来源后放行即可。
 
@@ -44,7 +44,7 @@
 
 - **热键线程**：在仅消息窗口上注册全局热键。桌面数确定后才开始注册，收到按键时把最新目标交给切换线程。热键冲突提示在后台弹出，定时器只在有热键需要重试时运行。
 - **桌面切换线程（`DesktopWorker`）**：监听桌面注册表键的变更，正常空闲时无需轮询。桌面列表变化时更新热键范围，有独立会话列表时按会话读取。收到 Explorer 重启通知后重新挂接监听并重建 COM 连接。
-- **窗口焦点**：确认切到目标桌面后，若系统已把焦点交给那里可用的窗口，就保留现有焦点。否则尝试激活目标桌面最上层的可用窗口。切到空桌面时，若焦点仍留在已隐藏的旧窗口上，尝试把焦点交回任务栏或桌面。
+- **窗口焦点**：确认切到目标桌面后，若系统已把焦点交给那里可用的窗口，就保留现有焦点。否则尝试激活目标桌面最上层的可用窗口。切到空桌面时，若焦点仍留在已隐藏的旧窗口上，尝试把焦点交回任务栏或桌面。切换前和目标窗口获得焦点后，会检查 Alt 是否仍按住，减少松开 Alt 时误打开应用菜单的情况。
 - **兼容回退（`NativeDesktopFallback`）**：COM 切换失败时，仅在能确认当前桌面位置的前提下，用 `Win+Ctrl+←/→` 逐步切换并核对位置。若系统不支持任何已知的私有 COM 接口，程序会直接使用回退，等 Explorer 重启后再探测。
 
 ## 编译

@@ -115,7 +115,10 @@ internal static class Program
                 {
                     int target = unchecked((int)wParam.ToUInt64()) - HotKeyBase;
                     if (target >= 0 && target < 9 && !Native.HasExtraModifier())
+                    {
+                        Native.MaskAltMenuIfNeeded(Native.GetForegroundWindow());
                         worker.RequestSwitch(target);
+                    }
                 }
                 else if (message == WM_DESKTOP_COUNT || (message == WM_TIMER && wParam == TimerId))
                     hotKeys.Update(worker.DesktopCount);
@@ -783,18 +786,22 @@ internal sealed class DesktopWorker : IDisposable
         return !_shouldCancel(target) && !currentObserved;
     }
 
-    // 在工作线程筛选窗口，最终激活交回收到热键的主线程。
+    // 确认切换后优先抑制 Alt 菜单，再筛选窗口交由主线程复核。
     private void _queueFocus(SwitchRequest request)
     {
         if (messageWindow == IntPtr.Zero || request != latestRequest || _shouldCancel(request.Target))
             return;
 
+        if ((Native.GetAsyncKeyState(Native.VK_MENU) & 0x8000) != 0)
+            Native.MaskAltMenuIfNeeded(Native.GetForegroundWindow());
+
         bool isShell;
         IntPtr window = WindowFocus.SelectTarget(_pumpForWorker, delegate { return _shouldCancel(request.Target); },
             out isShell);
-        if (window == IntPtr.Zero || request != latestRequest || _shouldCancel(request.Target))
+        if (request != latestRequest || _shouldCancel(request.Target))
             return;
 
+        // Shell 已恢复前台时没有待激活窗口，主线程仍需处理按住的 Alt。
         Interlocked.Exchange(ref pendingFocus, new FocusRequest
         {
             Switch = request,
@@ -1440,6 +1447,7 @@ internal sealed class RegistryChangeWatch : IDisposable
 internal static class WindowFocus
 {
     private const uint DWMWA_CLOAKED = 14;
+    private const int DWM_CLOAKED_SHELL = 0x00000002;
     private const long WS_EX_NOACTIVATE = 0x08000000;
     private const long WS_EX_TOOLWINDOW = 0x00000080;
     private const long WS_EX_APPWINDOW = 0x00040000;
@@ -1530,12 +1538,13 @@ internal static class WindowFocus
      * 步骤：
      *     1. 保留当前桌面的有效前台，复核普通候选或空桌面的壳兜底条件。
      *     2. 直接请求激活。若失败，探测前台线程并短暂连接输入队列重试。
+     *     3. 在目标桌面的实际前台窗口抑制仍按住的 Alt 触发菜单。
      *
      * Args:
-     *     window - 工作线程选中的窗口。
+     *     window - 工作线程选中的窗口，没有待激活目标时为零。
      *     isShell - 窗口是否为空桌面的系统壳兜底。
      * Returns:
-     *     无返回值，复核通过时尝试激活目标窗口。
+     *     无返回值，复核通过时激活目标窗口并按需掩码。
      */
     public static void Activate(IntPtr window, bool isShell)
     {
@@ -1543,11 +1552,17 @@ internal static class WindowFocus
         try
         {
             IntPtr currentForeground = Native.GetForegroundWindow();
-            if (!_canActivate(window, isShell, currentForeground, manager))
-                return;
-
-            if (!Native.SetForegroundWindow(window))
+            if (window != IntPtr.Zero && _canActivate(window, isShell, currentForeground, manager) &&
+                !Native.SetForegroundWindow(window))
                 _retryActivation(window, isShell, manager);
+
+            if ((Native.GetAsyncKeyState(Native.VK_MENU) & 0x8000) != 0)
+            {
+                IntPtr foreground = Native.GetForegroundWindow();
+                if (foreground != IntPtr.Zero &&
+                    (foreground == window || _isDesktopWindow(foreground, manager, false)))
+                    Native.MaskAltMenuIfNeeded(foreground);
+            }
         }
         finally
         {
@@ -1604,16 +1619,21 @@ internal static class WindowFocus
     }
 
     /*
-     * 检查穿透样式判定、窗口枚举和公开虚拟桌面接口。
+     * 检查桌面动画遮蔽、穿透样式和公开虚拟桌面接口。
      *
      * Args:
      *     无。
      * Returns:
-     *     样式判定正确且能查询窗口属性与桌面归属时为 true，不改变焦点。
+     *     遮蔽和样式规则正确且能查询窗口与桌面归属时为 true，不改变焦点。
      */
     public static bool CheckInterfaces()
     {
-        if (!_isClickThroughOverlay(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_APPWINDOW) ||
+        if (!_isDesktopCloakAllowed(true, DWM_CLOAKED_SHELL) ||
+            _isDesktopCloakAllowed(false, DWM_CLOAKED_SHELL) ||
+            _isDesktopCloakAllowed(true, DWM_CLOAKED_SHELL | 0x01) ||
+            _isDesktopCloakAllowed(true, DWM_CLOAKED_SHELL | 0x04) ||
+            !_isDesktopCloakAllowed(false, 0) ||
+            !_isClickThroughOverlay(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_APPWINDOW) ||
             _isClickThroughOverlay(WS_EX_LAYERED) || _isClickThroughOverlay(WS_EX_TRANSPARENT) ||
             _isClickThroughOverlay(0))
             return false;
@@ -1640,14 +1660,19 @@ internal static class WindowFocus
         finally { Marshal.ReleaseComObject(manager); }
     }
 
-    // 筛除壳窗口、Cloak 窗口和穿透浮层，候选窗口还需满足可交互条件。
+    // 筛除非当前桌面及不可交互的窗口，已确认的当前桌面允许 Shell 动画遮蔽。
     private static bool _isDesktopWindow(IntPtr window, IVirtualDesktopManager manager, bool candidate)
     {
         if (window == IntPtr.Zero || !Native.IsWindowVisible(window) || Native.IsIconic(window))
             return false;
 
+        bool onCurrentDesktop;
+        bool desktopKnown = _tryQueryCurrent(manager, window, out onCurrentDesktop);
+        if (desktopKnown && !onCurrentDesktop)
+            return false;
+
         int cloaked;
-        if (!_tryReadCloak(window, out cloaked) || cloaked != 0)
+        if (!_tryReadCloak(window, out cloaked) || !_isDesktopCloakAllowed(desktopKnown, cloaked))
             return false;
 
         StringBuilder name = new StringBuilder(256);
@@ -1678,8 +1703,13 @@ internal static class WindowFocus
                 return false;
         }
 
-        bool current;
-        return !_tryQueryCurrent(manager, window, out current) || current;
+        return true;
+    }
+
+    // 只有桌面归属已确认时才容许纯 Shell Cloak，仍排除应用和继承遮蔽。
+    private static bool _isDesktopCloakAllowed(bool desktopKnown, int cloaked)
+    {
+        return desktopKnown ? (cloaked & ~DWM_CLOAKED_SHELL) == 0 : cloaked == 0;
     }
 
     // 只有同时具备分层和点击穿透样式的窗口才按穿透浮层排除。
@@ -2061,6 +2091,24 @@ internal static class Logger
 
 internal static class Native
 {
+    internal const int VK_MENU = 0x12;
+    private const ushort MenuMaskKey = 0xE8;
+    private const uint MenuModeFlags = 0x1C;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GUITHREADINFO
+    {
+        internal uint size;
+        internal uint flags;
+        internal IntPtr active;
+        internal IntPtr focus;
+        internal IntPtr capture;
+        internal IntPtr menuOwner;
+        internal IntPtr moveSize;
+        internal IntPtr caret;
+        internal RECT caretRect;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     internal struct POINT { public int x; public int y; }
 
@@ -2111,13 +2159,49 @@ internal static class Native
         public UIntPtr extraInfo;
     }
 
+    /*
+     * 构造一条虚拟键输入，附上当前键盘布局提供的扫描码。
+     *
+     * Args:
+     *     key - 要发送的虚拟键。
+     *     up - 为 true 时构造抬起事件，否则构造按下事件。
+     * Returns:
+     *     INPUT - 可交给 SendInput 的键盘输入记录。
+     */
     internal static INPUT KeyInput(ushort key, bool up)
     {
         INPUT input = new INPUT();
         input.type = 1;
         input.union.keyboard.virtualKey = key;
+        input.union.keyboard.scanCode = (ushort)_mapVirtualKey(key, 0);
         input.union.keyboard.flags = up ? 0x0002u : 0u;
         return input;
+    }
+
+    /*
+     * 为仍按住的 Alt 补发掩码键，避免松开时激活目标窗口的菜单。
+     *
+     * Args:
+     *     targetWindow - 当前前台的目标窗口，菜单模式下跳过掩码。
+     * Returns:
+     *     无返回值，只收到按下事件时补发抬起。
+     */
+    internal static void MaskAltMenuIfNeeded(IntPtr targetWindow)
+    {
+        if (targetWindow == IntPtr.Zero || !IsDown(VK_MENU))
+            return;
+
+        uint processId;
+        uint threadId = GetWindowThreadProcessId(targetWindow, out processId);
+        GUITHREADINFO info = new GUITHREADINFO { size = (uint)Marshal.SizeOf(typeof(GUITHREADINFO)) };
+        if (threadId == 0 || !_getGuiThreadInfo(threadId, ref info) || (info.flags & MenuModeFlags) != 0 ||
+            GetForegroundWindow() != targetWindow || !IsDown(VK_MENU))
+            return;
+
+        INPUT release = KeyInput(MenuMaskKey, true);
+        int size = Marshal.SizeOf(typeof(INPUT));
+        if (SendInput(2, new[] { KeyInput(MenuMaskKey, false), release }, size) == 1)
+            SendInput(1, new[] { release }, size);
     }
 
     internal static bool HasExtraModifier()
@@ -2526,6 +2610,15 @@ internal static class Native
     internal static extern UIntPtr SetTimer(IntPtr window, UIntPtr id, uint milliseconds, IntPtr callback);
     [DllImport("user32.dll", SetLastError = true)]
     internal static extern bool KillTimer(IntPtr window, UIntPtr id);
+    // 读取目标线程的 GUI 状态，用于判断是否处于菜单模式。
+    [DllImport("user32.dll", EntryPoint = "GetGUIThreadInfo")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool _getGuiThreadInfo(uint threadId, ref GUITHREADINFO info);
+
+    // 将虚拟键映射到当前键盘布局的扫描码。
+    [DllImport("user32.dll", EntryPoint = "MapVirtualKeyW", ExactSpelling = true)]
+    private static extern uint _mapVirtualKey(uint code, uint mapType);
+
     [DllImport("user32.dll")]
     internal static extern short GetAsyncKeyState(int virtualKey);
     [DllImport("user32.dll", SetLastError = true)]
